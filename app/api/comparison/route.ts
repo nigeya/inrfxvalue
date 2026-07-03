@@ -14,11 +14,17 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const result = await fetchComparison(sourceCurrency, sendAmount, countryCode);
+  try {
+    const result = await fetchComparison(sourceCurrency, sendAmount, countryCode);
 
-  return NextResponse.json(result, {
-    headers: {
-      "Cache-Control": "public, s-maxage=900, stale-while-revalidate=1800",
-    },
-  });
+    return NextResponse.json(result, {
+      headers: {
+        "Cache-Control": "public, s-maxage=900, stale-while-revalidate=1800",
+      },
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Failed to fetch comparison rates";
+    return NextResponse.json({ error: message }, { status: 502 });
+  }
 }

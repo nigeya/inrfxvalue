@@ -32,11 +32,18 @@ export function ComparisonTool({ initialSlug, initialAmount }: Props) {
         countryCode: activeCorridor.countryCode,
       });
       const res = await fetch(`/api/comparison?${params}`);
-      if (!res.ok) throw new Error("Failed to load rates");
-      const json = (await res.json()) as ComparisonResult;
-      setData(json);
-    } catch {
-      setError("Could not load comparison. Please try again.");
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error ?? "Failed to load rates");
+      }
+      setData(json as ComparisonResult);
+    } catch (err) {
+      setData(null);
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not load live rates. Please try again."
+      );
     } finally {
       setLoading(false);
     }
@@ -63,13 +70,13 @@ export function ComparisonTool({ initialSlug, initialAmount }: Props) {
       </div>
 
       <p className="text-sm text-slate-600">
-        Comparing rates to send <strong>{activeCorridor.currency}</strong> from{" "}
+        Comparing live rates to send <strong>{activeCorridor.currency}</strong> from{" "}
         <strong>{activeCorridor.countryName}</strong> to <strong>India (INR)</strong>
       </p>
 
       {loading && (
         <div className="card animate-pulse text-center text-slate-500">
-          Loading best rates…
+          Loading live rates…
         </div>
       )}
 
@@ -78,7 +85,10 @@ export function ComparisonTool({ initialSlug, initialAmount }: Props) {
       )}
 
       {!loading && data && (
-        <ComparisonTable data={data} corridorSlug={activeCorridor.slug} />
+        <ComparisonTable
+          data={data}
+          corridorSlug={activeCorridor.slug}
+        />
       )}
     </div>
   );

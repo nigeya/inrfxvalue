@@ -1,6 +1,7 @@
 import type { ComparisonResult, ProviderQuote } from "./comparison";
-import { buildMockComparison } from "./comparison";
-import type { ProviderId } from "./affiliate-links";
+import { providerHasAffiliateLink, WISE_ALIAS_TO_AFFILIATE } from "./comparison";
+
+const WISE_GATEWAY = "https://wise.com/gateway/v4/comparisons";
 
 type WiseComparisonParams = {
   sourceCurrency: string;
@@ -8,107 +9,151 @@ type WiseComparisonParams = {
   sourceCountryCode?: string;
 };
 
+type WiseQuote = {
+  rate?: number;
+  fee?: number;
+  markup?: number;
+  receivedAmount?: number;
+  isConsideredMidMarketRate?: boolean;
+  dateCollected?: string;
+  deliveryEstimation?: {
+    duration?: { min?: string; max?: string } | null;
+    providerGivesEstimate?: boolean;
+  };
+};
+
 type WiseProvider = {
-  id?: string;
+  alias?: string;
+  id?: number;
   name: string;
-  quotes?: Array<{
-    rate?: number;
-    fee?: number;
-    markup?: number;
-    receivedAmount?: number;
-    deliveryEstimation?: {
-      duration?: { min?: string; max?: string };
-    };
-  }>;
+  type?: string;
+  quotes?: WiseQuote[];
 };
 
-const WISE_PROVIDER_MAP: Record<string, ProviderId> = {
-  wise: "wise",
-  transferwise: "wise",
-  remitly: "remitly",
-  worldremit: "worldremit",
-  instarem: "instarem",
-  xe: "xe",
-  "western-union": "western-union",
+type WiseGatewayResponse = {
+  amount?: number;
+  sourceCurrency?: string;
+  targetCurrency?: string;
+  providers?: WiseProvider[];
 };
 
-function parseDurationHours(iso?: string): number | null {
+function parseIsoDurationToHours(iso?: string): number | null {
   if (!iso) return null;
-  const match = iso.match(/PT(?:(\d+)H)?(?:(\d+)M)?/);
+  const match = iso.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?/);
   if (!match) return null;
   const hours = parseInt(match[1] ?? "0", 10);
   const minutes = parseInt(match[2] ?? "0", 10);
-  return hours + minutes / 60;
+  const seconds = parseFloat(match[3] ?? "0");
+  return hours + minutes / 60 + seconds / 3600;
+}
+
+function extractMidMarketRate(providers: WiseProvider[]): number {
+  for (const provider of providers) {
+    for (const quote of provider.quotes ?? []) {
+      if (quote.isConsideredMidMarketRate && quote.rate) {
+        return quote.rate;
+      }
+    }
+  }
+
+  const rates = providers
+    .flatMap((p) => p.quotes ?? [])
+    .map((q) => q.rate)
+    .filter((r): r is number => typeof r === "number");
+
+  return rates.length > 0 ? Math.max(...rates) : 0;
+}
+
+function getLatestCollectedAt(providers: WiseProvider[]): string {
+  let latest = "";
+  for (const provider of providers) {
+    for (const quote of provider.quotes ?? []) {
+      if (quote.dateCollected && quote.dateCollected > latest) {
+        latest = quote.dateCollected;
+      }
+    }
+  }
+  return latest || new Date().toISOString();
 }
 
 function mapWiseProvider(provider: WiseProvider): ProviderQuote | null {
   const quote = provider.quotes?.[0];
   if (!quote?.rate || quote.receivedAmount == null) return null;
 
-  const slug = (provider.id ?? provider.name).toLowerCase().replace(/\s+/g, "-");
-  const id = WISE_PROVIDER_MAP[slug] ?? "wise";
-
+  const alias = provider.alias ?? provider.name.toLowerCase().replace(/\s+/g, "-");
   const delivery = quote.deliveryEstimation?.duration;
 
   return {
-    id,
+    id: alias,
     name: provider.name,
     rate: quote.rate,
     fee: quote.fee ?? 0,
     markup: quote.markup ?? 0,
     receivedAmount: quote.receivedAmount,
-    deliveryMinHours: parseDurationHours(delivery?.min),
-    deliveryMaxHours: parseDurationHours(delivery?.max),
+    deliveryMinHours: parseIsoDurationToHours(delivery?.min),
+    deliveryMaxHours: parseIsoDurationToHours(delivery?.max),
+    hasAffiliateLink: providerHasAffiliateLink(alias),
   };
 }
 
-export async function fetchWiseComparison(
+export async function fetchWiseGatewayComparison(
   params: WiseComparisonParams
 ): Promise<ComparisonResult> {
-  const baseUrl = process.env.WISE_API_BASE_URL ?? "https://api.transferwise.com";
-  const token = process.env.WISE_API_TOKEN;
-
-  if (!token) {
-    return buildMockComparison(params.sourceCurrency, params.sendAmount);
-  }
-
-  const url = new URL(`${baseUrl}/v4/comparisons`);
+  const url = new URL(WISE_GATEWAY);
   url.searchParams.set("sourceCurrency", params.sourceCurrency);
   url.searchParams.set("targetCurrency", "INR");
   url.searchParams.set("sendAmount", String(params.sendAmount));
+
   if (params.sourceCountryCode) {
     url.searchParams.set("providerCountry", params.sourceCountryCode);
   }
 
   const response = await fetch(url.toString(), {
     headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
+      Accept: "application/json",
     },
     next: { revalidate: 900 },
   });
 
   if (!response.ok) {
-    throw new Error(`Wise API error: ${response.status}`);
+    throw new Error(`Wise comparison API error: ${response.status}`);
   }
 
-  const data = await response.json();
-  const providers: ProviderQuote[] = (data.providers ?? [])
+  const data = (await response.json()) as WiseGatewayResponse;
+  const rawProviders = data.providers ?? [];
+
+  const providers: ProviderQuote[] = rawProviders
     .map(mapWiseProvider)
-    .filter((p: ProviderQuote | null): p is ProviderQuote => p !== null)
-    .sort((a: ProviderQuote, b: ProviderQuote) => b.receivedAmount - a.receivedAmount);
+    .filter((p): p is ProviderQuote => p !== null)
+    .sort((a, b) => b.receivedAmount - a.receivedAmount);
 
-  if (providers.length > 0) {
-    providers[0].isBest = true;
+  if (providers.length === 0) {
+    throw new Error("No providers returned for this corridor");
   }
+
+  providers[0].isBest = true;
 
   return {
     sourceCurrency: params.sourceCurrency,
     targetCurrency: "INR",
     sendAmount: params.sendAmount,
-    midMarketRate: data.midMarketRate ?? 0,
+    midMarketRate: extractMidMarketRate(rawProviders),
     providers,
-    updatedAt: new Date().toISOString(),
-    isMock: false,
+    updatedAt: getLatestCollectedAt(rawProviders),
   };
+}
+
+export function getAffiliateProviderIdFromAlias(alias: string): string | null {
+  return WISE_ALIAS_TO_AFFILIATE[alias] ?? null;
+}
+
+export function buildWiseCompareUrl(
+  sourceCurrency: string,
+  sendAmount: number
+): string {
+  const url = new URL("https://wise.com/compare/");
+  url.searchParams.set("sourceCurrency", sourceCurrency);
+  url.searchParams.set("targetCurrency", "INR");
+  url.searchParams.set("sendAmount", String(sendAmount));
+  return url.toString();
 }
